@@ -266,7 +266,7 @@
       } while (!selfOnly && (el = el.parentNode));
     }
 
-    var matrixFn = window.DOMMatrix || window.WebKitCSSMatrix || window.CSSMatrix;
+    var matrixFn = window.DOMMatrix || window.WebKitCSSMatrix || window.CSSMatrix || window.MSCSSMatrix;
     /*jshint -W056 */
 
     return matrixFn && new matrixFn(appliedTransforms);
@@ -1320,6 +1320,11 @@
 
       if (originalTarget.isContentEditable) {
         return;
+      } // Safari ignores further event handling after mousedown
+
+
+      if (!this.nativeDraggable && Safari && target && target.tagName.toUpperCase() === 'SELECT') {
+        return;
       }
 
       target = closest(target, options.draggable, el, false);
@@ -2136,6 +2141,8 @@
         css(document.body, 'user-select', '');
       }
 
+      css(dragEl, 'transform', '');
+
       if (evt) {
         if (moved) {
           evt.cancelable && evt.preventDefault();
@@ -2399,6 +2406,8 @@
       });
 
       this._onDrop();
+
+      this._disableDelayedDragEvents();
 
       sortables.splice(sortables.indexOf(this.el), 1);
       this.el = el = null;
@@ -3076,23 +3085,24 @@
     p2.insertBefore(n1, p2.children[i2]);
   }
 
-  var multiDragElements = [],
-      multiDragClones = [],
-      lastMultiDragSelect,
-      // for selection with modifier key down (SHIFT)
-  multiDragSortable,
-      initialFolding = false,
-      // Initial multi-drag fold when drag started
-  folding = false,
-      // Folding any other time
-  dragStarted = false,
-      dragEl$1,
-      clonesFromRect,
-      clonesHidden;
+  // This is intentionally cross-instance for coordination between sortables
+
+  var multiDragSortable;
 
   function MultiDragPlugin() {
     function MultiDrag(sortable) {
-      // Bind all private methods
+      // Initialize per-instance state (was previously module-scoped globals)
+      this.multiDragElements = [];
+      this.multiDragClones = [];
+      this.lastMultiDragSelect = null;
+      this.folding = false;
+      this.initialFolding = false;
+      this._dragStarted = false;
+      this.dragEl = null;
+      this.clonesFromRect = null;
+      this.clonesHidden = false;
+      this._longPressSelectPending = false; // Bind all private methods
+
       for (var fn in this) {
         if (fn.charAt(0) === '_' && typeof this[fn] === 'function') {
           this[fn] = this[fn].bind(this);
@@ -3111,11 +3121,13 @@
       this.defaults = {
         selectedClass: 'sortable-selected',
         multiDragKey: null,
+        multiDragDelay: 0,
         setData: function setData(dataTransfer, dragEl) {
           var data = '';
+          var md = this.multiDrag;
 
-          if (multiDragElements.length && multiDragSortable === sortable) {
-            multiDragElements.forEach(function (multiDragElement, i) {
+          if (md && md.multiDragElements.length && multiDragSortable === this) {
+            md.multiDragElements.forEach(function (multiDragElement, i) {
               data += (!i ? '' : ', ') + multiDragElement.textContent;
             });
           } else {
@@ -3131,66 +3143,116 @@
       multiDragKeyDown: false,
       isMultiDrag: false,
       delayStartGlobal: function delayStartGlobal(_ref) {
-        var dragged = _ref.dragEl;
-        dragEl$1 = dragged;
+        var dragged = _ref.dragEl,
+            originalEvent = _ref.originalEvent;
+        this.dragEl = dragged; // Detect touch input for long-press-to-select feature
+
+        if (this.options.multiDragDelay > 0) {
+          var isTouch = originalEvent && (originalEvent.touches || originalEvent.pointerType && originalEvent.pointerType === 'touch');
+
+          if (isTouch && !this.multiDragElements.includes(dragged)) {
+            this._longPressSelectPending = true;
+          }
+        }
       },
-      delayEnded: function delayEnded() {
-        this.isMultiDrag = ~multiDragElements.indexOf(dragEl$1);
+      delayEnded: function delayEnded(_ref2) {
+        var evt = _ref2.evt;
+
+        // Long press to select on touch devices
+        if (this._longPressSelectPending) {
+          this._longPressSelectPending = false;
+          var el = this.dragEl,
+              sortable = this.sortable,
+              options = this.options;
+          toggleClass(el, options.selectedClass, !~this.multiDragElements.indexOf(el));
+
+          if (!~this.multiDragElements.indexOf(el)) {
+            this.multiDragElements.push(el);
+            dispatchEvent({
+              sortable: sortable,
+              rootEl: sortable.el,
+              name: 'select',
+              targetEl: el,
+              originalEvt: evt
+            });
+            this.lastMultiDragSelect = el;
+            multiDragSortable = sortable;
+          } else {
+            this.multiDragElements.splice(this.multiDragElements.indexOf(el), 1);
+            this.lastMultiDragSelect = null;
+            dispatchEvent({
+              sortable: sortable,
+              rootEl: sortable.el,
+              name: 'deselect',
+              targetEl: el,
+              originalEvt: evt
+            });
+          } // Cancel the drag — only selection should happen
+
+
+          evt.cancel();
+          return;
+        }
+
+        this.isMultiDrag = ~this.multiDragElements.indexOf(this.dragEl);
       },
-      setupClone: function setupClone(_ref2) {
-        var sortable = _ref2.sortable,
-            cancel = _ref2.cancel;
+      setupClone: function setupClone(_ref3) {
+        var sortable = _ref3.sortable,
+            cancel = _ref3.cancel;
         if (!this.isMultiDrag) return;
 
-        for (var i = 0; i < multiDragElements.length; i++) {
-          multiDragClones.push(clone(multiDragElements[i]));
-          multiDragClones[i].sortableIndex = multiDragElements[i].sortableIndex;
-          multiDragClones[i].draggable = false;
-          multiDragClones[i].style['will-change'] = '';
-          toggleClass(multiDragClones[i], this.options.selectedClass, false);
-          multiDragElements[i] === dragEl$1 && toggleClass(multiDragClones[i], this.options.chosenClass, false);
+        for (var i = 0; i < this.multiDragElements.length; i++) {
+          this.multiDragClones.push(clone(this.multiDragElements[i]));
+          this.multiDragClones[i].sortableIndex = this.multiDragElements[i].sortableIndex;
+          this.multiDragClones[i].draggable = false;
+          this.multiDragClones[i].style['will-change'] = '';
+          toggleClass(this.multiDragClones[i], this.options.selectedClass, false);
+          this.multiDragElements[i] === this.dragEl && toggleClass(this.multiDragClones[i], this.options.chosenClass, false);
         }
 
         sortable._hideClone();
 
         cancel();
       },
-      clone: function clone(_ref3) {
-        var sortable = _ref3.sortable,
-            rootEl = _ref3.rootEl,
-            dispatchSortableEvent = _ref3.dispatchSortableEvent,
-            cancel = _ref3.cancel;
+      clone: function clone(_ref4) {
+        var sortable = _ref4.sortable,
+            rootEl = _ref4.rootEl,
+            dispatchSortableEvent = _ref4.dispatchSortableEvent,
+            cancel = _ref4.cancel;
         if (!this.isMultiDrag) return;
 
         if (!this.options.removeCloneOnHide) {
-          if (multiDragElements.length && multiDragSortable === sortable) {
-            insertMultiDragClones(true, rootEl);
+          if (this.multiDragElements.length && multiDragSortable === sortable) {
+            this._insertClones(true, rootEl);
+
             dispatchSortableEvent('clone');
             cancel();
           }
         }
       },
-      showClone: function showClone(_ref4) {
-        var cloneNowShown = _ref4.cloneNowShown,
-            rootEl = _ref4.rootEl,
-            cancel = _ref4.cancel;
+      showClone: function showClone(_ref5) {
+        var cloneNowShown = _ref5.cloneNowShown,
+            rootEl = _ref5.rootEl,
+            cancel = _ref5.cancel;
         if (!this.isMultiDrag) return;
-        insertMultiDragClones(false, rootEl);
-        multiDragClones.forEach(function (clone) {
+
+        this._insertClones(false, rootEl);
+
+        this.multiDragClones.forEach(function (clone) {
           css(clone, 'display', '');
         });
         cloneNowShown();
-        clonesHidden = false;
+        this.clonesHidden = false;
         cancel();
       },
-      hideClone: function hideClone(_ref5) {
+      hideClone: function hideClone(_ref6) {
         var _this = this;
 
-        var sortable = _ref5.sortable,
-            cloneNowHidden = _ref5.cloneNowHidden,
-            cancel = _ref5.cancel;
+        var sortable = _ref6.sortable,
+            cloneNowHidden = _ref6.cloneNowHidden,
+            cancel = _ref6.cancel;
         if (!this.isMultiDrag) return;
-        multiDragClones.forEach(function (clone) {
+        this.multiDragClones.forEach(function (clone) {
           css(clone, 'display', 'none');
 
           if (_this.options.removeCloneOnHide && clone.parentNode) {
@@ -3198,29 +3260,26 @@
           }
         });
         cloneNowHidden();
-        clonesHidden = true;
+        this.clonesHidden = true;
         cancel();
       },
-      dragStartGlobal: function dragStartGlobal(_ref6) {
-        var sortable = _ref6.sortable;
-
-        if (!this.isMultiDrag && multiDragSortable) {
-          multiDragSortable.multiDrag._deselectMultiDrag();
-        }
-
-        multiDragElements.forEach(function (multiDragElement) {
+      dragStartGlobal: function dragStartGlobal(_ref7) {
+        var sortable = _ref7.sortable;
+        // Only process if this instance is the active multi-drag source
+        if (!this.isMultiDrag) return;
+        this.multiDragElements.forEach(function (multiDragElement) {
           multiDragElement.sortableIndex = index(multiDragElement);
         }); // Sort multi-drag elements
 
-        multiDragElements = multiDragElements.sort(function (a, b) {
+        this.multiDragElements = this.multiDragElements.sort(function (a, b) {
           return a.sortableIndex - b.sortableIndex;
         });
-        dragStarted = true;
+        this._dragStarted = true;
       },
-      dragStarted: function dragStarted(_ref7) {
+      dragStarted: function dragStarted(_ref8) {
         var _this2 = this;
 
-        var sortable = _ref7.sortable;
+        var sortable = _ref8.sortable;
         if (!this.isMultiDrag) return;
 
         if (this.options.sort) {
@@ -3233,74 +3292,79 @@
           sortable.captureAnimationState();
 
           if (this.options.animation) {
-            multiDragElements.forEach(function (multiDragElement) {
-              if (multiDragElement === dragEl$1) return;
+            this.multiDragElements.forEach(function (multiDragElement) {
+              if (multiDragElement === _this2.dragEl) return;
               css(multiDragElement, 'position', 'absolute');
             });
-            var dragRect = getRect(dragEl$1, false, true, true);
-            multiDragElements.forEach(function (multiDragElement) {
-              if (multiDragElement === dragEl$1) return;
+            var dragRect = getRect(this.dragEl, false, true, true);
+            this.multiDragElements.forEach(function (multiDragElement) {
+              if (multiDragElement === _this2.dragEl) return;
               setRect(multiDragElement, dragRect);
             });
-            folding = true;
-            initialFolding = true;
+            this.folding = true;
+            this.initialFolding = true;
           }
         }
 
         sortable.animateAll(function () {
-          folding = false;
-          initialFolding = false;
+          _this2.folding = false;
+          _this2.initialFolding = false;
 
           if (_this2.options.animation) {
-            multiDragElements.forEach(function (multiDragElement) {
+            _this2.multiDragElements.forEach(function (multiDragElement) {
               unsetRect(multiDragElement);
             });
           } // Remove all auxiliary multidrag items from el, if sorting enabled
 
 
           if (_this2.options.sort) {
-            removeMultiDragElements();
+            _this2._removeElements();
           }
         });
       },
-      dragOver: function dragOver(_ref8) {
-        var target = _ref8.target,
-            completed = _ref8.completed,
-            cancel = _ref8.cancel;
+      dragOver: function dragOver(_ref9) {
+        var target = _ref9.target,
+            completed = _ref9.completed,
+            cancel = _ref9.cancel;
 
-        if (folding && ~multiDragElements.indexOf(target)) {
+        if (this.folding && ~this.multiDragElements.indexOf(target)) {
           completed(false);
           cancel();
         }
       },
-      revert: function revert(_ref9) {
-        var fromSortable = _ref9.fromSortable,
-            rootEl = _ref9.rootEl,
-            sortable = _ref9.sortable,
-            dragRect = _ref9.dragRect;
+      revert: function revert(_ref10) {
+        var _this3 = this;
 
-        if (multiDragElements.length > 1) {
+        var fromSortable = _ref10.fromSortable,
+            rootEl = _ref10.rootEl,
+            sortable = _ref10.sortable,
+            dragRect = _ref10.dragRect;
+
+        if (this.multiDragElements.length > 1) {
           // Setup unfold animation
-          multiDragElements.forEach(function (multiDragElement) {
+          this.multiDragElements.forEach(function (multiDragElement) {
             sortable.addAnimationState({
               target: multiDragElement,
-              rect: folding ? getRect(multiDragElement) : dragRect
+              rect: _this3.folding ? getRect(multiDragElement) : dragRect
             });
             unsetRect(multiDragElement);
             multiDragElement.fromRect = dragRect;
             fromSortable.removeAnimationState(multiDragElement);
           });
-          folding = false;
-          insertMultiDragElements(!this.options.removeCloneOnHide, rootEl);
+          this.folding = false;
+
+          this._insertElements(!this.options.removeCloneOnHide, rootEl);
         }
       },
-      dragOverCompleted: function dragOverCompleted(_ref10) {
-        var sortable = _ref10.sortable,
-            isOwner = _ref10.isOwner,
-            insertion = _ref10.insertion,
-            activeSortable = _ref10.activeSortable,
-            parentEl = _ref10.parentEl,
-            putSortable = _ref10.putSortable;
+      dragOverCompleted: function dragOverCompleted(_ref11) {
+        var _this4 = this;
+
+        var sortable = _ref11.sortable,
+            isOwner = _ref11.isOwner,
+            insertion = _ref11.insertion,
+            activeSortable = _ref11.activeSortable,
+            parentEl = _ref11.parentEl,
+            putSortable = _ref11.putSortable;
         var options = this.options;
 
         if (insertion) {
@@ -3309,41 +3373,41 @@
             activeSortable._hideClone();
           }
 
-          initialFolding = false; // If leaving sort:false root, or already folding - Fold to new location
+          this.initialFolding = false; // If leaving sort:false root, or already folding - Fold to new location
 
-          if (options.animation && multiDragElements.length > 1 && (folding || !isOwner && !activeSortable.options.sort && !putSortable)) {
+          if (options.animation && this.multiDragElements.length > 1 && (this.folding || !isOwner && !activeSortable.options.sort && !putSortable)) {
             // Fold: Set all multi drag elements's rects to dragEl's rect when multi-drag elements are invisible
-            var dragRectAbsolute = getRect(dragEl$1, false, true, true);
-            multiDragElements.forEach(function (multiDragElement) {
-              if (multiDragElement === dragEl$1) return;
+            var dragRectAbsolute = getRect(this.dragEl, false, true, true);
+            this.multiDragElements.forEach(function (multiDragElement) {
+              if (multiDragElement === _this4.dragEl) return;
               setRect(multiDragElement, dragRectAbsolute); // Move element(s) to end of parentEl so that it does not interfere with multi-drag clones insertion if they are inserted
               // while folding, and so that we can capture them again because old sortable will no longer be fromSortable
 
               parentEl.appendChild(multiDragElement);
             });
-            folding = true;
+            this.folding = true;
           } // Clones must be shown (and check to remove multi drags) after folding when interfering multiDragElements are moved out
 
 
           if (!isOwner) {
             // Only remove if not folding (folding will remove them anyways)
-            if (!folding) {
-              removeMultiDragElements();
+            if (!this.folding) {
+              this._removeElements();
             }
 
-            if (multiDragElements.length > 1) {
-              var clonesHiddenBefore = clonesHidden;
+            if (this.multiDragElements.length > 1) {
+              var clonesHiddenBefore = this.clonesHidden;
 
               activeSortable._showClone(sortable); // Unfold animation for clones if showing from hidden
 
 
-              if (activeSortable.options.animation && !clonesHidden && clonesHiddenBefore) {
-                multiDragClones.forEach(function (clone) {
+              if (activeSortable.options.animation && !this.clonesHidden && clonesHiddenBefore) {
+                this.multiDragClones.forEach(function (clone) {
                   activeSortable.addAnimationState({
                     target: clone,
-                    rect: clonesFromRect
+                    rect: _this4.clonesFromRect
                   });
-                  clone.fromRect = clonesFromRect;
+                  clone.fromRect = _this4.clonesFromRect;
                   clone.thisAnimationDuration = null;
                 });
               }
@@ -3353,122 +3417,68 @@
           }
         }
       },
-      dragOverAnimationCapture: function dragOverAnimationCapture(_ref11) {
-        var dragRect = _ref11.dragRect,
-            isOwner = _ref11.isOwner,
-            activeSortable = _ref11.activeSortable;
-        multiDragElements.forEach(function (multiDragElement) {
+      dragOverAnimationCapture: function dragOverAnimationCapture(_ref12) {
+        var dragRect = _ref12.dragRect,
+            isOwner = _ref12.isOwner,
+            activeSortable = _ref12.activeSortable;
+        this.multiDragElements.forEach(function (multiDragElement) {
           multiDragElement.thisAnimationDuration = null;
         });
 
         if (activeSortable.options.animation && !isOwner && activeSortable.multiDrag.isMultiDrag) {
-          clonesFromRect = _extends({}, dragRect);
-          var dragMatrix = matrix(dragEl$1, true);
-          clonesFromRect.top -= dragMatrix.f;
-          clonesFromRect.left -= dragMatrix.e;
+          this.clonesFromRect = _extends({}, dragRect);
+          var dragMatrix = matrix(this.dragEl, true);
+          this.clonesFromRect.top -= dragMatrix.f;
+          this.clonesFromRect.left -= dragMatrix.e;
         }
       },
       dragOverAnimationComplete: function dragOverAnimationComplete() {
-        if (folding) {
-          folding = false;
-          removeMultiDragElements();
+        if (this.folding) {
+          this.folding = false;
+
+          this._removeElements();
         }
       },
-      drop: function drop(_ref12) {
-        var evt = _ref12.originalEvent,
-            rootEl = _ref12.rootEl,
-            parentEl = _ref12.parentEl,
-            sortable = _ref12.sortable,
-            dispatchSortableEvent = _ref12.dispatchSortableEvent,
-            oldIndex = _ref12.oldIndex,
-            putSortable = _ref12.putSortable;
+      drop: function drop(_ref13) {
+        var _this5 = this;
+
+        var evt = _ref13.originalEvent,
+            rootEl = _ref13.rootEl,
+            parentEl = _ref13.parentEl,
+            sortable = _ref13.sortable,
+            dispatchSortableEvent = _ref13.dispatchSortableEvent,
+            oldIndex = _ref13.oldIndex,
+            putSortable = _ref13.putSortable;
         var toSortable = putSortable || this.sortable;
         if (!evt) return;
         var options = this.options,
             children = parentEl.children; // Multi-drag selection
 
-        if (!dragStarted) {
+        if (!this._dragStarted) {
           if (options.multiDragKey && !this.multiDragKeyDown) {
             this._deselectMultiDrag();
           }
 
-          toggleClass(dragEl$1, options.selectedClass, !~multiDragElements.indexOf(dragEl$1));
-
-          if (!~multiDragElements.indexOf(dragEl$1)) {
-            multiDragElements.push(dragEl$1);
-            dispatchEvent({
-              sortable: sortable,
-              rootEl: rootEl,
-              name: 'select',
-              targetEl: dragEl$1,
-              originalEvt: evt
-            }); // Modifier activated, select from last to dragEl
-
-            if (evt.shiftKey && lastMultiDragSelect && sortable.el.contains(lastMultiDragSelect)) {
-              var lastIndex = index(lastMultiDragSelect),
-                  currentIndex = index(dragEl$1);
-
-              if (~lastIndex && ~currentIndex && lastIndex !== currentIndex) {
-                // Must include lastMultiDragSelect (select it), in case modified selection from no selection
-                // (but previous selection existed)
-                var n, i;
-
-                if (currentIndex > lastIndex) {
-                  i = lastIndex;
-                  n = currentIndex;
-                } else {
-                  i = currentIndex;
-                  n = lastIndex + 1;
-                }
-
-                for (; i < n; i++) {
-                  if (~multiDragElements.indexOf(children[i])) continue;
-                  toggleClass(children[i], options.selectedClass, true);
-                  multiDragElements.push(children[i]);
-                  dispatchEvent({
-                    sortable: sortable,
-                    rootEl: rootEl,
-                    name: 'select',
-                    targetEl: children[i],
-                    originalEvt: evt
-                  });
-                }
-              }
-            } else {
-              lastMultiDragSelect = dragEl$1;
-            }
-
-            multiDragSortable = toSortable;
-          } else {
-            multiDragElements.splice(multiDragElements.indexOf(dragEl$1), 1);
-            lastMultiDragSelect = null;
-            dispatchEvent({
-              sortable: sortable,
-              rootEl: rootEl,
-              name: 'deselect',
-              targetEl: dragEl$1,
-              originalEvt: evt
-            });
-          }
+          this._toggleSelection(this.dragEl, evt, sortable, rootEl, children, toSortable);
         } // Multi-drag drop
 
 
-        if (dragStarted && this.isMultiDrag) {
+        if (this._dragStarted && this.isMultiDrag) {
           // Do not "unfold" after around dragEl if reverted
-          if ((parentEl[expando].options.sort || parentEl !== rootEl) && multiDragElements.length > 1) {
-            var dragRect = getRect(dragEl$1),
-                multiDragIndex = index(dragEl$1, ':not(.' + this.options.selectedClass + ')');
-            if (!initialFolding && options.animation) dragEl$1.thisAnimationDuration = null;
+          if ((parentEl[expando].options.sort || parentEl !== rootEl) && this.multiDragElements.length > 1) {
+            var dragRect = getRect(this.dragEl),
+                multiDragIndex = index(this.dragEl, ':not(.' + this.options.selectedClass + ')');
+            if (!this.initialFolding && options.animation) this.dragEl.thisAnimationDuration = null;
             toSortable.captureAnimationState();
 
-            if (!initialFolding) {
+            if (!this.initialFolding) {
               if (options.animation) {
-                dragEl$1.fromRect = dragRect;
-                multiDragElements.forEach(function (multiDragElement) {
+                this.dragEl.fromRect = dragRect;
+                this.multiDragElements.forEach(function (multiDragElement) {
                   multiDragElement.thisAnimationDuration = null;
 
-                  if (multiDragElement !== dragEl$1) {
-                    var rect = folding ? getRect(multiDragElement) : dragRect;
+                  if (multiDragElement !== _this5.dragEl) {
+                    var rect = _this5.folding ? getRect(multiDragElement) : dragRect;
                     multiDragElement.fromRect = rect; // Prepare unfold animation
 
                     toSortable.addAnimationState({
@@ -3481,8 +3491,9 @@
               // properly they must all be removed
 
 
-              removeMultiDragElements();
-              multiDragElements.forEach(function (multiDragElement) {
+              this._removeElements();
+
+              this.multiDragElements.forEach(function (multiDragElement) {
                 if (children[multiDragIndex]) {
                   parentEl.insertBefore(multiDragElement, children[multiDragIndex]);
                 } else {
@@ -3494,9 +3505,9 @@
               // unfolding around dragEl, even though dragEl may not have his index changed, so update event
               // must be fired here as Sortable will not.
 
-              if (oldIndex === index(dragEl$1)) {
+              if (oldIndex === index(this.dragEl)) {
                 var update = false;
-                multiDragElements.forEach(function (multiDragElement) {
+                this.multiDragElements.forEach(function (multiDragElement) {
                   if (multiDragElement.sortableIndex !== index(multiDragElement)) {
                     update = true;
                     return;
@@ -3510,7 +3521,7 @@
             } // Must be done after capturing individual rects (scroll bar)
 
 
-            multiDragElements.forEach(function (multiDragElement) {
+            this.multiDragElements.forEach(function (multiDragElement) {
               unsetRect(multiDragElement);
             });
             toSortable.animateAll();
@@ -3521,14 +3532,15 @@
 
 
         if (rootEl === parentEl || putSortable && putSortable.lastPutMode !== 'clone') {
-          multiDragClones.forEach(function (clone) {
+          this.multiDragClones.forEach(function (clone) {
             clone.parentNode && clone.parentNode.removeChild(clone);
           });
         }
       },
       nullingGlobal: function nullingGlobal() {
-        this.isMultiDrag = dragStarted = false;
-        multiDragClones.length = 0;
+        this.isMultiDrag = this._dragStarted = false;
+        this.multiDragClones.length = 0;
+        this._longPressSelectPending = false;
       },
       destroyGlobal: function destroyGlobal() {
         this._deselectMultiDrag();
@@ -3539,19 +3551,161 @@
         off(document, 'keydown', this._checkKeyDown);
         off(document, 'keyup', this._checkKeyUp);
       },
+      // ── Batch API ──────────────────────────────────────────────
+
+      /**
+       * Select all draggable children in this sortable
+       */
+      selectAll: function selectAll() {
+        var sortable = this.sortable,
+            children = sortable.el.children,
+            options = sortable.options;
+
+        for (var i = 0; i < children.length; i++) {
+          var child = children[i];
+          if (!closest(child, options.draggable, sortable.el, false)) continue;
+          if (options.filter && typeof options.filter === 'string' && matches(child, options.filter)) continue;
+          if (~this.multiDragElements.indexOf(child)) continue;
+          this.multiDragElements.push(child);
+          toggleClass(child, options.selectedClass, true);
+          dispatchEvent({
+            sortable: sortable,
+            rootEl: sortable.el,
+            name: 'select',
+            targetEl: child,
+            originalEvt: null
+          });
+        }
+
+        multiDragSortable = sortable;
+      },
+
+      /**
+       * Deselect all currently selected elements
+       */
+      deselectAll: function deselectAll() {
+        while (this.multiDragElements.length) {
+          var el = this.multiDragElements[0];
+          toggleClass(el, this.options.selectedClass, false);
+          this.multiDragElements.shift();
+          dispatchEvent({
+            sortable: this.sortable,
+            rootEl: this.sortable.el,
+            name: 'deselect',
+            targetEl: el,
+            originalEvt: null
+          });
+        }
+
+        if (multiDragSortable === this.sortable) {
+          multiDragSortable = null;
+        }
+      },
+
+      /**
+       * Get a copy of all currently selected elements
+       * @returns {HTMLElement[]}
+       */
+      getSelectedItems: function getSelectedItems() {
+        return _toConsumableArray(this.multiDragElements);
+      },
+
+      /**
+       * Check if an element is currently selected
+       * @param  {HTMLElement} el
+       * @returns {Boolean}
+       */
+      isSelected: function isSelected(el) {
+        return !!~this.multiDragElements.indexOf(el);
+      },
+      // ── Internal Methods ───────────────────────────────────────
+
+      /**
+       * Toggle selection state of an element, dispatching events.
+       * When called from drop handler (with sortable/rootEl/children/toSortable),
+       * handles SHIFT-range selection.
+       */
+      _toggleSelection: function _toggleSelection(el, evt, sortable, rootEl, children, toSortable) {
+        var options = this.options;
+        toggleClass(el, options.selectedClass, !~this.multiDragElements.indexOf(el));
+
+        if (!~this.multiDragElements.indexOf(el)) {
+          this.multiDragElements.push(el);
+          dispatchEvent({
+            sortable: sortable,
+            rootEl: rootEl,
+            name: 'select',
+            targetEl: el,
+            originalEvt: evt
+          }); // Modifier activated, select from last to el (SHIFT-range)
+
+          if (evt && evt.shiftKey && this.lastMultiDragSelect && sortable.el.contains(this.lastMultiDragSelect)) {
+            var lastIndex = index(this.lastMultiDragSelect),
+                currentIndex = index(el);
+
+            if (~lastIndex && ~currentIndex && lastIndex !== currentIndex) {
+              var n, i;
+
+              if (currentIndex > lastIndex) {
+                i = lastIndex;
+                n = currentIndex;
+              } else {
+                i = currentIndex;
+                n = lastIndex + 1;
+              }
+
+              for (; i < n; i++) {
+                if (~this.multiDragElements.indexOf(children[i])) continue;
+                toggleClass(children[i], options.selectedClass, true);
+                this.multiDragElements.push(children[i]);
+                dispatchEvent({
+                  sortable: sortable,
+                  rootEl: rootEl,
+                  name: 'select',
+                  targetEl: children[i],
+                  originalEvt: evt
+                });
+              }
+            }
+          } else {
+            this.lastMultiDragSelect = el;
+          }
+
+          multiDragSortable = toSortable;
+        } else {
+          this.multiDragElements.splice(this.multiDragElements.indexOf(el), 1);
+          this.lastMultiDragSelect = null;
+          dispatchEvent({
+            sortable: sortable,
+            rootEl: rootEl,
+            name: 'deselect',
+            targetEl: el,
+            originalEvt: evt
+          });
+        }
+      },
       _deselectMultiDrag: function _deselectMultiDrag(evt) {
-        if (dragStarted) return; // Only deselect if selection is in this sortable
+        if (this._dragStarted) return; // Only deselect if target is not item in this sortable
 
-        if (multiDragSortable !== this.sortable) return; // Only deselect if target is not item in this sortable
+        if (evt && closest(evt.target, this.options.draggable, this.sortable.el, false)) return; // Don't deselect if click was on an item in another sortable
+        // (each sortable manages its own selection independently)
 
-        if (evt && closest(evt.target, this.options.draggable, this.sortable.el, false)) return; // Only deselect if left click
+        if (evt && evt.target) {
+          var node = evt.target;
+
+          while (node && node !== document && node !== this.sortable.el) {
+            if (node[expando] && node[expando] !== this.sortable) return;
+            node = node.parentNode;
+          }
+        } // Only deselect if left click
+
 
         if (evt && evt.button !== 0) return;
 
-        while (multiDragElements.length) {
-          var el = multiDragElements[0];
+        while (this.multiDragElements.length) {
+          var el = this.multiDragElements[0];
           toggleClass(el, this.options.selectedClass, false);
-          multiDragElements.shift();
+          this.multiDragElements.shift();
           dispatchEvent({
             sortable: this.sortable,
             rootEl: this.sortable.el,
@@ -3570,6 +3724,37 @@
         if (evt.key === this.options.multiDragKey) {
           this.multiDragKeyDown = false;
         }
+      },
+      // ── Instance helper methods (were previously free functions) ──
+      _insertElements: function _insertElements(clonesInserted, rootEl) {
+        this.multiDragElements.forEach(function (multiDragElement, i) {
+          var target = rootEl.children[multiDragElement.sortableIndex + (clonesInserted ? Number(i) : 0)];
+
+          if (target) {
+            rootEl.insertBefore(multiDragElement, target);
+          } else {
+            rootEl.appendChild(multiDragElement);
+          }
+        });
+      },
+      _insertClones: function _insertClones(elementsInserted, rootEl) {
+        this.multiDragClones.forEach(function (clone, i) {
+          var target = rootEl.children[clone.sortableIndex + (elementsInserted ? Number(i) : 0)];
+
+          if (target) {
+            rootEl.insertBefore(clone, target);
+          } else {
+            rootEl.appendChild(clone);
+          }
+        });
+      },
+      _removeElements: function _removeElements() {
+        var _this6 = this;
+
+        this.multiDragElements.forEach(function (multiDragElement) {
+          if (multiDragElement === _this6.dragEl) return;
+          multiDragElement.parentNode && multiDragElement.parentNode.removeChild(multiDragElement);
+        });
       }
     };
     return _extends(MultiDrag, {
@@ -3582,16 +3767,21 @@
          */
         select: function select(el) {
           var sortable = el.parentNode[expando];
-          if (!sortable || !sortable.options.multiDrag || ~multiDragElements.indexOf(el)) return;
+          if (!sortable || !sortable.options.multiDrag) return;
+          var md = sortable.multiDrag;
+          if (!md || ~md.multiDragElements.indexOf(el)) return; // Update multiDragSortable to track which sortable initiated the last selection
+          // (used for clone/data handling during drag)
 
-          if (multiDragSortable && multiDragSortable !== sortable) {
-            multiDragSortable.multiDrag._deselectMultiDrag();
-
-            multiDragSortable = sortable;
-          }
-
+          multiDragSortable = sortable;
           toggleClass(el, sortable.options.selectedClass, true);
-          multiDragElements.push(el);
+          md.multiDragElements.push(el);
+          dispatchEvent({
+            sortable: sortable,
+            rootEl: sortable.el,
+            name: 'select',
+            targetEl: el,
+            originalEvt: null
+          });
         },
 
         /**
@@ -3599,19 +3789,67 @@
          * @param  {HTMLElement} el    The element to be deselected
          */
         deselect: function deselect(el) {
-          var sortable = el.parentNode[expando],
-              index = multiDragElements.indexOf(el);
-          if (!sortable || !sortable.options.multiDrag || !~index) return;
+          var sortable = el.parentNode[expando];
+          if (!sortable || !sortable.options.multiDrag) return;
+          var md = sortable.multiDrag;
+          if (!md) return;
+          var idx = md.multiDragElements.indexOf(el);
+          if (!~idx) return;
           toggleClass(el, sortable.options.selectedClass, false);
-          multiDragElements.splice(index, 1);
+          md.multiDragElements.splice(idx, 1);
+          dispatchEvent({
+            sortable: sortable,
+            rootEl: sortable.el,
+            name: 'deselect',
+            targetEl: el,
+            originalEvt: null
+          });
+        },
+
+        /**
+         * Selects all draggable items in the sortable containing the provided element
+         * @param  {HTMLElement} el    An element within the sortable
+         */
+        selectAll: function selectAll(el) {
+          var sortable = el[expando] || el.parentNode[expando];
+          if (sortable && sortable.multiDrag) sortable.multiDrag.selectAll();
+        },
+
+        /**
+         * Deselects all items in the sortable containing the provided element
+         * @param  {HTMLElement} el    An element within the sortable
+         */
+        deselectAll: function deselectAll(el) {
+          var sortable = el[expando] || el.parentNode[expando];
+          if (sortable && sortable.multiDrag) sortable.multiDrag.deselectAll();
+        },
+
+        /**
+         * Gets all selected items in the sortable containing the provided element
+         * @param  {HTMLElement} el    An element within the sortable
+         * @returns {HTMLElement[]}
+         */
+        getSelectedItems: function getSelectedItems(el) {
+          var sortable = el[expando] || el.parentNode[expando];
+          return sortable && sortable.multiDrag ? sortable.multiDrag.getSelectedItems() : [];
+        },
+
+        /**
+         * Checks if the provided element is currently selected
+         * @param  {HTMLElement} el    The element to check
+         * @returns {Boolean}
+         */
+        isSelected: function isSelected(el) {
+          var sortable = el.parentNode && el.parentNode[expando];
+          return sortable && sortable.multiDrag ? sortable.multiDrag.isSelected(el) : false;
         }
       },
       eventProperties: function eventProperties() {
-        var _this3 = this;
+        var _this7 = this;
 
         var oldIndicies = [],
             newIndicies = [];
-        multiDragElements.forEach(function (multiDragElement) {
+        this.multiDragElements.forEach(function (multiDragElement) {
           oldIndicies.push({
             multiDragElement: multiDragElement,
             index: multiDragElement.sortableIndex
@@ -3619,10 +3857,10 @@
 
           var newIndex;
 
-          if (folding && multiDragElement !== dragEl$1) {
+          if (_this7.folding && multiDragElement !== _this7.dragEl) {
             newIndex = -1;
-          } else if (folding) {
-            newIndex = index(multiDragElement, ':not(.' + _this3.options.selectedClass + ')');
+          } else if (_this7.folding) {
+            newIndex = index(multiDragElement, ':not(.' + _this7.options.selectedClass + ')');
           } else {
             newIndex = index(multiDragElement);
           }
@@ -3633,8 +3871,8 @@
           });
         });
         return {
-          items: _toConsumableArray(multiDragElements),
-          clones: [].concat(multiDragClones),
+          items: _toConsumableArray(this.multiDragElements),
+          clones: _toConsumableArray(this.multiDragClones),
           oldIndicies: oldIndicies,
           newIndicies: newIndicies
         };
@@ -3652,43 +3890,6 @@
           return key;
         }
       }
-    });
-  }
-
-  function insertMultiDragElements(clonesInserted, rootEl) {
-    multiDragElements.forEach(function (multiDragElement, i) {
-      var target = rootEl.children[multiDragElement.sortableIndex + (clonesInserted ? Number(i) : 0)];
-
-      if (target) {
-        rootEl.insertBefore(multiDragElement, target);
-      } else {
-        rootEl.appendChild(multiDragElement);
-      }
-    });
-  }
-  /**
-   * Insert multi-drag clones
-   * @param  {[Boolean]} elementsInserted  Whether the multi-drag elements are inserted
-   * @param  {HTMLElement} rootEl
-   */
-
-
-  function insertMultiDragClones(elementsInserted, rootEl) {
-    multiDragClones.forEach(function (clone, i) {
-      var target = rootEl.children[clone.sortableIndex + (elementsInserted ? Number(i) : 0)];
-
-      if (target) {
-        rootEl.insertBefore(clone, target);
-      } else {
-        rootEl.appendChild(clone);
-      }
-    });
-  }
-
-  function removeMultiDragElements() {
-    multiDragElements.forEach(function (multiDragElement) {
-      if (multiDragElement === dragEl$1) return;
-      multiDragElement.parentNode && multiDragElement.parentNode.removeChild(multiDragElement);
     });
   }
 
