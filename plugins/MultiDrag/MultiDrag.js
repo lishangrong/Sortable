@@ -48,6 +48,7 @@ function MultiDragPlugin() {
 		this.defaults = {
 			selectedClass: 'sortable-selected',
 			multiDragKey: null,
+			avoidImplicitDeselect: false,
 			setData(dataTransfer, dragEl) {
 				let data = '';
 				if (multiDragElements.length && multiDragSortable === sortable) {
@@ -307,7 +308,7 @@ function MultiDragPlugin() {
 
 			// Multi-drag selection
 			if (!dragStarted) {
-				if (options.multiDragKey && !this.multiDragKeyDown) {
+				if (options.multiDragKey && !this.multiDragKeyDown && !options.avoidImplicitDeselect) {
 					this._deselectMultiDrag();
 				}
 				toggleClass(dragEl, options.selectedClass, !~multiDragElements.indexOf(dragEl));

@@ -266,7 +266,7 @@
       } while (!selfOnly && (el = el.parentNode));
     }
 
-    var matrixFn = window.DOMMatrix || window.WebKitCSSMatrix || window.CSSMatrix;
+    var matrixFn = window.DOMMatrix || window.WebKitCSSMatrix || window.CSSMatrix || window.MSCSSMatrix;
     /*jshint -W056 */
 
     return matrixFn && new matrixFn(appliedTransforms);
@@ -1320,6 +1320,11 @@
 
       if (originalTarget.isContentEditable) {
         return;
+      } // Safari ignores further event handling after mousedown
+
+
+      if (!this.nativeDraggable && Safari && target && target.tagName.toUpperCase() === 'SELECT') {
+        return;
       }
 
       target = closest(target, options.draggable, el, false);
@@ -1702,6 +1707,7 @@
         }
 
         ghostEl = dragEl.cloneNode(true);
+        ghostEl.removeAttribute('id');
         toggleClass(ghostEl, options.ghostClass, false);
         toggleClass(ghostEl, options.fallbackClass, true);
         toggleClass(ghostEl, options.dragClass, true);
@@ -2136,6 +2142,8 @@
         css(document.body, 'user-select', '');
       }
 
+      css(dragEl, 'transform', '');
+
       if (evt) {
         if (moved) {
           evt.cancelable && evt.preventDefault();
@@ -2399,6 +2407,8 @@
       });
 
       this._onDrop();
+
+      this._disableDelayedDragEvents();
 
       sortables.splice(sortables.indexOf(this.el), 1);
       this.el = el = null;
@@ -3111,6 +3121,7 @@
       this.defaults = {
         selectedClass: 'sortable-selected',
         multiDragKey: null,
+        avoidImplicitDeselect: false,
         setData: function setData(dataTransfer, dragEl) {
           var data = '';
 
@@ -3388,7 +3399,7 @@
             children = parentEl.children; // Multi-drag selection
 
         if (!dragStarted) {
-          if (options.multiDragKey && !this.multiDragKeyDown) {
+          if (options.multiDragKey && !this.multiDragKeyDown && !options.avoidImplicitDeselect) {
             this._deselectMultiDrag();
           }
 

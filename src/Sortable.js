@@ -881,6 +881,7 @@ Sortable.prototype = /** @lends Sortable.prototype */ {
 
 
 			ghostEl = dragEl.cloneNode(true);
+			ghostEl.removeAttribute('id');
 
 			toggleClass(ghostEl, options.ghostClass, false);
 			toggleClass(ghostEl, options.fallbackClass, true);
